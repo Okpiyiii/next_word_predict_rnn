@@ -1,0 +1,667 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D LSTM Predictive Keyboard</title>
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <style>
+        :root {
+            --bg-color: #f4f7f9;
+            --text-color: #1a202c;
+            --pred-color: #a0aec0;
+            --accent-color: #319795;
+            --accent-bg: #e6fffa;
+        }
+
+        * {
+            box-sizing: border-box;
+            margin: 0;
+            padding: 0;
+            font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+        }
+
+        body {
+            background-color: var(--bg-color);
+            display: flex;
+            flex-direction: column;
+            height: 100vh;
+            overflow: hidden;
+        }
+
+        /* Top UI Layer */
+        #ui-layer {
+            flex: 0 0 35%;
+            padding: 40px 10%;
+            display: flex;
+            flex-direction: column;
+            justify-content: flex-end;
+            align-items: flex-start;
+            z-index: 10;
+            background: linear-gradient(to bottom, #ffffff, #f4f7f9);
+            box-shadow: 0 10px 30px rgba(0, 0, 0, 0.03);
+            border-bottom: 1px solid #e2e8f0;
+        }
+
+        .status-badge {
+            background: var(--accent-bg);
+            color: var(--accent-color);
+            padding: 6px 14px;
+            border-radius: 20px;
+            font-size: 0.85rem;
+            font-weight: 600;
+            margin-bottom: 1.5rem;
+            display: inline-flex;
+            align-items: center;
+            gap: 8px;
+            box-shadow: 0 2px 5px rgba(49, 151, 149, 0.1);
+        }
+
+        .pulse {
+            width: 8px;
+            height: 8px;
+            background-color: var(--accent-color);
+            border-radius: 50%;
+            animation: pulsing 1.5s infinite ease-in-out;
+        }
+
+        @keyframes pulsing {
+            0% { transform: scale(0.8); opacity: 0.5; }
+            50% { transform: scale(1.2); opacity: 1; }
+            100% { transform: scale(0.8); opacity: 0.5; }
+        }
+
+        #text-display {
+            font-size: 3.5rem;
+            color: var(--text-color);
+            line-height: 1.2;
+            word-wrap: break-word;
+            width: 100%;
+            min-height: 4.2rem;
+            font-weight: 500;
+            letter-spacing: -0.02em;
+            position: relative;
+        }
+
+        .prediction {
+            color: var(--pred-color);
+        }
+
+        .cursor {
+            display: inline-block;
+            width: 4px;
+            height: 3.2rem;
+            background: #fa5a49;
+            animation: blink 1s infinite;
+            vertical-align: bottom;
+            margin-left: 2px;
+            border-radius: 2px;
+        }
+
+        @keyframes blink {
+            0%, 100% { opacity: 1; }
+            50% { opacity: 0; }
+        }
+
+        .helper-text {
+            margin-top: 15px;
+            color: #718096;
+            font-size: 0.95rem;
+        }
+
+        kbd {
+            background: #edf2f7;
+            padding: 3px 6px;
+            border-radius: 4px;
+            font-size: 0.8rem;
+            font-family: monospace;
+            border: 1px solid #cbd5e0;
+        }
+
+        /* 3D Canvas Container */
+        #canvas-container {
+            flex: 1;
+            width: 100%;
+            position: relative;
+            cursor: pointer;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="ui-layer">
+        <div class="status-badge">
+            <div class="pulse"></div>
+            RNN/LSTM Prediction Active
+        </div>
+        <div id="text-display">
+            <span id="typed-text"></span><span id="predicted-text" class="prediction"></span><span class="cursor"></span>
+        </div>
+        <div class="helper-text">
+            Type with your keyboard or click the 3D keys. Press <kbd>TAB</kbd> to accept the prediction.
+        </div>
+    </div>
+
+    <div id="canvas-container"></div>
+
+    <script>
+        // ==========================================
+        // 1. FastAPI Predictor Integration
+        // ==========================================
+        
+        let currentText = "";
+        let currentPrediction = "";
+        let lastPredictText = null;
+
+        const elTyped = document.getElementById('typed-text');
+        const elPred = document.getElementById('predicted-text');
+
+        async function fetchPrediction(text) {
+            // we only predict if string exists
+            if (!text || text.trim() === "") return "";
+            try {
+                const res = await fetch("http://127.0.0.1:8000/predict", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ text: text })
+                });
+                const data = await res.json();
+                return data.predicted_word || "";
+            } catch (err) {
+                console.error("Prediction error:", err);
+                return "";
+            }
+        }
+
+        async function updateUI() {
+            elTyped.innerText = currentText;
+            
+            if (currentText === lastPredictText) return; // Ignore duplicate calls
+            
+            const reqText = currentText;
+            lastPredictText = reqText;
+            
+            // Show loading state gracefully
+            elPred.style.opacity = 0.5;
+            
+            const newPrediction = await fetchPrediction(reqText);
+            
+            // If user typed more while waiting, discard this result
+            if (currentText !== reqText) return;
+            
+            currentPrediction = newPrediction;
+            elPred.innerText = currentPrediction;
+            elPred.style.opacity = 1;
+
+            // Framer Motion-like spring animation for the prediction text
+            if (currentPrediction) {
+                elPred.animate([
+                    { opacity: 0, transform: 'translateX(-5px) scale(0.98)' },
+                    { opacity: 1, transform: 'translateX(0) scale(1)' }
+                ], {
+                    duration: 400,
+                    easing: 'cubic-bezier(0.175, 0.885, 0.32, 1.275)'
+                });
+            }
+        }
+        
+        updateUI();
+
+        // ==========================================
+        // 2. 3D Keyboard Scene Setup
+        // ==========================================
+        const container = document.getElementById('canvas-container');
+        const scene = new THREE.Scene();
+        scene.fog = new THREE.Fog(0xf4f7f9, 10, 30);
+
+        // Lower FOV and higher Y position for a near-orthographic top-down view
+        const camera = new THREE.PerspectiveCamera(35, window.innerWidth / (window.innerHeight * 0.65), 0.1, 100);
+        camera.position.set(0, 11, 1.5);
+        camera.lookAt(0, 0, 0);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight * 0.65);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        renderer.shadowMap.enabled = true;
+        renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 1.1;
+        container.appendChild(renderer.domElement);
+
+        // Realistic Lighting
+        const hemiLight = new THREE.HemisphereLight(0xffffff, 0x444455, 0.5);
+        scene.add(hemiLight);
+
+        const dirLight = new THREE.DirectionalLight(0xffffff, 0.85);
+        dirLight.position.set(5, 15, 8);
+        dirLight.castShadow = true;
+        dirLight.shadow.mapSize.width = 2048;
+        dirLight.shadow.mapSize.height = 2048;
+        dirLight.shadow.camera.near = 0.5;
+        dirLight.shadow.camera.far = 30;
+        dirLight.shadow.camera.left = -15;
+        dirLight.shadow.camera.right = 15;
+        dirLight.shadow.camera.top = 15;
+        dirLight.shadow.camera.bottom = -15;
+        dirLight.shadow.bias = -0.0005;
+        dirLight.shadow.radius = 4; // Softer, realistic shadow edges
+        scene.add(dirLight);
+
+        const pointLight = new THREE.PointLight(0xdcfaf3, 0.3, 20);
+        pointLight.position.set(-5, 5, 2);
+        scene.add(pointLight);
+
+        // Floor
+        const planeGeo = new THREE.PlaneGeometry(100, 100);
+        const planeMat = new THREE.ShadowMaterial({ opacity: 0.08 });
+        const plane = new THREE.Mesh(planeGeo, planeMat);
+        plane.rotation.x = -Math.PI / 2;
+        plane.position.y = -0.5;
+        plane.receiveShadow = true;
+        scene.add(plane);
+
+        // ==========================================
+        // 3. Keyboard Layout & Generation
+        // ==========================================
+        
+        // Color Palette with Soothing Aesthetic
+        const colors = {
+            m: '#8be9d5', // Mint
+            r: '#fa5a49', // Coral/Red
+            o: '#faa237', // Orange
+            y: '#ffeb54', // Yellow
+            b: '#bde0fe'  // Cute Pastel Baby Blue
+        };
+
+        const textColors = {
+            m: '#1e293b', // Deep Dark Slate on Mint (Light Keycap)
+            r: '#ffffff', // White on Red (Dark Keycap)
+            o: '#ffffff', // White on Orange (Dark Keycap)
+            y: '#1e293b', // Deep Dark Slate on Yellow (Light Keycap)
+            b: '#1e293b'  // Deep Dark Slate on Pastel Blue (Light Keycap)
+        };
+
+        // 4x12 Ortholinear Layout mapping to JS KeyCodes and physical typing chars
+        const keyboardLayout = [
+            [{l:'TAB', w:1, c:'m', k:'Tab', ch:''}, {l:'Q', w:1, c:'m', k:'KeyQ', ch:'q'}, {l:'W', w:1, c:'m', k:'KeyW', ch:'w'}, {l:'E', w:1, c:'m', k:'KeyE', ch:'e'}, {l:'R', w:1, c:'m', k:'KeyR', ch:'r'}, {l:'T', w:1, c:'r', k:'KeyT', ch:'t'}, {l:'Y', w:1, c:'o', k:'KeyY', ch:'y'}, {l:'U', w:1, c:'y', k:'KeyU', ch:'u'}, {l:'I', w:1, c:'b', k:'KeyI', ch:'i'}, {l:'O', w:1, c:'b', k:'KeyO', ch:'o'}, {l:'P', w:1, c:'b', k:'KeyP', ch:'p'}, {l:'BACK SPACE', w:1, c:'b', k:'Backspace', ch:''}],
+            [{l:'ESC', w:1, c:'m', k:'Escape', ch:''}, {l:'A', w:1, c:'m', k:'KeyA', ch:'a'}, {l:'S', w:1, c:'m', k:'KeyS', ch:'s'}, {l:'D', w:1, c:'m', k:'KeyD', ch:'d'}, {l:'F', w:1, c:'r', k:'KeyF', ch:'f'}, {l:'G', w:1, c:'o', k:'KeyG', ch:'g'}, {l:'H', w:1, c:'y', k:'KeyH', ch:'h'}, {l:'J', w:1, c:'b', k:'KeyJ', ch:'j'}, {l:'K', w:1, c:'b', k:'KeyK', ch:'k'}, {l:'L', w:1, c:'b', k:'KeyL', ch:'l'}, {l:';', w:1, c:'b', k:'Semicolon', ch:';'}, {l:'\'', w:1, c:'b', k:'Quote', ch:'\''}],
+            [{l:'SHIFT', w:1, c:'m', k:'ShiftLeft', ch:''}, {l:'Z', w:1, c:'m', k:'KeyZ', ch:'z'}, {l:'X', w:1, c:'m', k:'KeyX', ch:'x'}, {l:'C', w:1, c:'r', k:'KeyC', ch:'c'}, {l:'V', w:1, c:'o', k:'KeyV', ch:'v'}, {l:'B', w:1, c:'y', k:'KeyB', ch:'b'}, {l:'N', w:1, c:'b', k:'KeyN', ch:'n'}, {l:'M', w:1, c:'b', k:'KeyM', ch:'m'}, {l:',', w:1, c:'b', k:'Comma', ch:','}, {l:'.', w:1, c:'b', k:'Period', ch:'.'}, {l:'?', w:1, c:'b', k:'Slash', ch:'?'}, {l:'RETURN', w:1, c:'b', k:'Enter', ch:'\n'}],
+            [{l:'CAPS LOCK', w:1, c:'m', k:'CapsLock', ch:''}, {l:'CTRL', w:1, c:'m', k:'ControlLeft', ch:''}, {l:'ALT', w:1, c:'r', k:'AltLeft', ch:''}, {l:'SUPER', w:1, c:'o', k:'MetaLeft', ch:''}, {l:'LOWER', w:1, c:'y', k:'Fn', ch:''}, {l:'SPACE', w:2, c:'b', k:'Space', ch:' '}, {l:'RAISE', w:1, c:'b', k:'ContextMenu', ch:''}, {l:'LEFT', w:1, c:'b', k:'ArrowLeft', ch:''}, {l:'DOWN', w:1, c:'b', k:'ArrowDown', ch:''}, {l:'UP', w:1, c:'b', k:'ArrowUp', ch:''}, {l:'RIGHT', w:1, c:'b', k:'ArrowRight', ch:''}]
+        ];
+
+        const keyObjects = {}; // Map keyCode -> 3D Mesh
+        const keyGroup = new THREE.Group();
+        scene.add(keyGroup);
+
+        // Base/Case
+        const caseGeo = new THREE.BoxGeometry(13.8, 0.5, 4.8);
+        // More realistic case material
+        const caseMat = new THREE.MeshPhysicalMaterial({ 
+            color: '#f8fafc', // sleek, soft whitish case color
+            roughness: 0.7,
+            metalness: 0.2,
+            clearcoat: 0.1
+        });
+        const kbCase = new THREE.Mesh(caseGeo, caseMat);
+        kbCase.position.set(0, -0.35, 0);
+        kbCase.receiveShadow = true;
+        kbCase.castShadow = true;
+        keyGroup.add(kbCase);
+
+        function createKeycapGeometry(width, height, depth) {
+            // Use 1 segment so bevel applies only to the 4 outer corners, preventing the top face grid from criss-crossing and shattering
+            const geom = new THREE.BoxGeometry(width, height, depth, 1, 1, 1);
+            const pos = geom.attributes.position;
+            const bevel = 0.15; // Increased inward slope
+            
+            for (let i = 0; i < pos.count; i++) {
+                const y = pos.getY(i);
+                if (y > 0) {
+                    const x = pos.getX(i);
+                    const z = pos.getZ(i);
+                    
+                    // Apply bevel
+                    pos.setX(i, x > 0 ? x - bevel : x + bevel);
+                    pos.setZ(i, z > 0 ? z - bevel : z + bevel);
+                    
+                    // Removed the 3D concavity dip from the top face
+                    // A perfectly flat top mathematically guarantees 0 shadow acne 
+                    // and flawless text rendering without triangle distortion.
+                }
+            }
+            geom.computeVertexNormals();
+            return geom;
+        }
+
+        function createKeyTexture(text, bgColor, txtColor, widthU) {
+            const canvas = document.createElement('canvas');
+            // High resolution for ultra-crisp text (fixed pixelation)
+            canvas.width = 1024 * widthU;
+            canvas.height = 1024;
+            const ctx = canvas.getContext('2d');
+
+            ctx.fillStyle = bgColor;
+            ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+            // Restoring the specific text colors requested by the design
+            ctx.fillStyle = txtColor;
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+
+            // Massive font size 
+            let fontSize = 420; // Increased size to maximize screen space
+            if (text.length > 4) fontSize = 200;
+            if (text.length > 7) fontSize = 160;
+            // Dropped font-weight to 700 to prevent thick bleeding and improve crisp clarity
+            ctx.font = `700 ${fontSize}px "Segoe UI", -apple-system, sans-serif`;
+
+            const words = text.split(' ');
+            if (words.length > 1) {
+                // Multi-line centering
+                ctx.fillText(words[0], canvas.width / 2, canvas.height / 2 - (fontSize * 0.45));
+                ctx.fillText(words[1], canvas.width / 2, canvas.height / 2 + (fontSize * 0.45));
+            } else {
+                ctx.fillText(text, canvas.width / 2, canvas.height / 2);
+            }
+
+            const texture = new THREE.CanvasTexture(canvas);
+            // Enforce Mipmaps to prevent extreme aliasing/triangle shattering on 3D objects
+            texture.generateMipmaps = true;
+            texture.minFilter = THREE.LinearMipmapLinearFilter;
+            texture.magFilter = THREE.LinearFilter;
+            texture.anisotropy = renderer.capabilities.getMaxAnisotropy();
+            texture.encoding = THREE.sRGBEncoding;
+            
+            return texture;
+        }
+
+        const UNIT_SIZE = 1.0;
+        const SPACING = 0.1;
+        const TOTAL_WIDTH = 12 * (UNIT_SIZE + SPACING) - SPACING;
+        const TOTAL_DEPTH = 4 * (UNIT_SIZE + SPACING) - SPACING;
+
+        keyboardLayout.forEach((row, rIdx) => {
+            let currentCol = 0;
+            row.forEach((keyData) => {
+                const w = keyData.w || 1;
+                
+                const physWidth = (w * UNIT_SIZE) + ((w - 1) * SPACING);
+                const geom = createKeycapGeometry(physWidth, 0.4, UNIT_SIZE);
+                
+                const bgColor = colors[keyData.c];
+                const txtColor = textColors[keyData.c];
+                const tex = createKeyTexture(keyData.l, bgColor, txtColor, w);
+
+                // Realistic Plastic Material (PBT-like)
+                const matProps = {
+                    color: bgColor,
+                    roughness: 0.65,
+                    metalness: 0.05,
+                    clearcoat: 0.2,
+                    clearcoatRoughness: 0.3
+                };
+                
+                const matSide = new THREE.MeshPhysicalMaterial(matProps);
+                
+                // Reduce glare and roughness on the top face specifically to make text pop
+                const matTop = new THREE.MeshPhysicalMaterial({ 
+                    ...matProps, 
+                    map: tex,
+                    roughness: 0.9,
+                    clearcoat: 0.05
+                });
+                
+                // BoxGeometry faces: +x, -x, +y (top), -y, +z, -z
+                const materials = [matSide, matSide, matTop, matSide, matSide, matSide];
+
+                const mesh = new THREE.Mesh(geom, materials);
+                
+                // Calculate position centered on origin
+                const xPos = (currentCol * (UNIT_SIZE + SPACING)) + (physWidth / 2) - (TOTAL_WIDTH / 2);
+                const zPos = rIdx * (UNIT_SIZE + SPACING) - (TOTAL_DEPTH / 2) + 0.5;
+
+                mesh.position.set(xPos, 0, zPos);
+                mesh.castShadow = true;
+                mesh.receiveShadow = false; // Strictly prevents self-shadowing triangulation bugs
+
+                // User data for interactions with Spring Physics variables
+                mesh.userData = {
+                    targetY: 0,
+                    velocity: 0,
+                    code: keyData.k,
+                    char: keyData.ch,
+                    label: keyData.l
+                };
+
+                keyGroup.add(mesh);
+                keyObjects[keyData.k] = mesh;
+
+                currentCol += w;
+            });
+        });
+
+        // ==========================================
+        // 4. Interaction & Typing Logic
+        // ==========================================
+        const AudioContext = window.AudioContext || window.webkitAudioContext;
+        let audioCtx;
+
+        function playThock() {
+            try {
+                if (!audioCtx) audioCtx = new AudioContext();
+                if (audioCtx.state === 'suspended') audioCtx.resume();
+                const time = audioCtx.currentTime;
+
+                // 1. Initial Plastic Tap (High snap of the tactile bump)
+                const snap = audioCtx.createOscillator();
+                const snapGain = audioCtx.createGain();
+                snap.type = 'square';
+                snap.frequency.setValueAtTime(600, time);
+                snap.frequency.exponentialRampToValueAtTime(100, time + 0.015);
+                snapGain.gain.setValueAtTime(0.03, time);
+                snapGain.gain.exponentialRampToValueAtTime(0.001, time + 0.015);
+                snap.connect(snapGain);
+                snapGain.connect(audioCtx.destination);
+                snap.start(time);
+                snap.stop(time + 0.02);
+
+                // 2. Heavy Bottom-Out (Deep thud against the plate)
+                const thump = audioCtx.createOscillator();
+                const thumpGain = audioCtx.createGain();
+                thump.type = 'sine';
+                thump.frequency.setValueAtTime(150, time + 0.005);
+                thump.frequency.exponentialRampToValueAtTime(40, time + 0.04);
+                thumpGain.gain.setValueAtTime(0.4, time + 0.005);
+                thumpGain.gain.exponentialRampToValueAtTime(0.01, time + 0.05);
+                thump.connect(thumpGain);
+                thumpGain.connect(audioCtx.destination);
+                thump.start(time + 0.005);
+                thump.stop(time + 0.06);
+
+                // 3. Case Resonance / Spring Ring (Hollow plastic echoing)
+                const bufferSize = audioCtx.sampleRate * 0.04;
+                const buffer = audioCtx.createBuffer(1, bufferSize, audioCtx.sampleRate);
+                const data = buffer.getChannelData(0);
+                for (let i = 0; i < bufferSize; i++) data[i] = Math.random() * 2 - 1;
+                
+                const noise = audioCtx.createBufferSource();
+                noise.buffer = buffer;
+                const noiseFilter = audioCtx.createBiquadFilter();
+                noiseFilter.type = 'bandpass';
+                noiseFilter.frequency.value = 500; 
+                noiseFilter.Q.value = 1.5;
+                const noiseGain = audioCtx.createGain();
+                noiseGain.gain.setValueAtTime(0.15, time + 0.005);
+                noiseGain.gain.exponentialRampToValueAtTime(0.01, time + 0.04);
+                
+                noise.connect(noiseFilter);
+                noiseFilter.connect(noiseGain);
+                noiseGain.connect(audioCtx.destination);
+                noise.start(time + 0.005);
+            } catch(e) {}
+        }
+
+        function playClackUp() {
+            try {
+                if (!audioCtx) audioCtx = new AudioContext();
+                if (audioCtx.state === 'suspended') audioCtx.resume();
+                const time = audioCtx.currentTime;
+
+                // Lighter, higher pitched clack (Switch hitting the top housing on release)
+                const click = audioCtx.createOscillator();
+                const clickGain = audioCtx.createGain();
+                click.type = 'triangle';
+                click.frequency.setValueAtTime(700, time);
+                click.frequency.exponentialRampToValueAtTime(200, time + 0.02);
+                clickGain.gain.setValueAtTime(0.07, time);
+                clickGain.gain.exponentialRampToValueAtTime(0.01, time + 0.03);
+                click.connect(clickGain);
+                clickGain.connect(audioCtx.destination);
+                click.start(time);
+                click.stop(time + 0.04);
+            } catch(e) {}
+        }
+
+        function pressKey(mesh) {
+            if (!mesh) return;
+            mesh.userData.targetY = -0.15;
+            playThock();
+            
+            // Logic processing
+            const char = mesh.userData.char;
+            const code = mesh.userData.code;
+
+            if (code === 'Tab') {
+                if (currentPrediction) {
+                    currentText += currentPrediction;
+                    updateUI();
+                }
+            } else if (code === 'Backspace') {
+                currentText = currentText.slice(0, -1);
+                updateUI();
+            } else if (char !== '') {
+                currentText += char;
+                updateUI();
+            }
+        }
+
+        function releaseKey(mesh) {
+            if (!mesh) return;
+            // Only play the upstroke if the key was actually pressed down
+            if (mesh.userData.targetY !== 0) {
+                playClackUp();
+            }
+            mesh.userData.targetY = 0;
+        }
+
+        // Physical Keyboard Events
+        window.addEventListener('keydown', (e) => {
+            if (e.code === 'Tab') e.preventDefault(); // Prevent tab switching
+            const mesh = keyObjects[e.code];
+            if (mesh && mesh.userData.targetY === 0) {
+                pressKey(mesh);
+            }
+        });
+
+        window.addEventListener('keyup', (e) => {
+            const mesh = keyObjects[e.code];
+            if (mesh) {
+                releaseKey(mesh);
+            }
+        });
+
+        // Mouse Events (Raycasting)
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+        let hoveredMesh = null;
+        let pressedMesh = null;
+
+        function getIntersectedMesh(e) {
+            const rect = renderer.domElement.getBoundingClientRect();
+            mouse.x = ((e.clientX - rect.left) / rect.width) * 2 - 1;
+            mouse.y = - ((e.clientY - rect.top) / rect.height) * 2 + 1;
+            raycaster.setFromCamera(mouse, camera);
+            const intersects = raycaster.intersectObjects(keyGroup.children);
+            if (intersects.length > 0 && intersects[0].object !== kbCase) {
+                return intersects[0].object;
+            }
+            return null;
+        }
+
+        container.addEventListener('pointerdown', (e) => {
+            pressedMesh = getIntersectedMesh(e);
+            if (pressedMesh) pressKey(pressedMesh);
+        });
+
+        window.addEventListener('pointerup', () => {
+            if (pressedMesh) {
+                releaseKey(pressedMesh);
+                pressedMesh = null;
+            }
+        });
+
+        // Parallax Camera Effect Disabled for Fixed Orientation
+        let targetCamX = 0;
+        let targetCamZ = 1.0; // Pushed Z slightly to lock in a perfectly balanced center view
+        /* 
+        window.addEventListener('mousemove', (e) => {
+            const normX = (e.clientX / window.innerWidth) * 2 - 1;
+            const normY = (e.clientY / window.innerHeight) * 2 - 1;
+            targetCamX = normX * 1.5;
+            // Adjust base Z to match the new top-down camera position
+            targetCamZ = 1.5 + normY * 1.5;
+        });
+        */
+
+        // Handle Resize
+        window.addEventListener('resize', () => {
+            const height = window.innerHeight * 0.65;
+            camera.aspect = window.innerWidth / height;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, height);
+        });
+
+        // ==========================================
+        // 5. Render Loop
+        // ==========================================
+        function animate() {
+            requestAnimationFrame(animate);
+
+            // Spring physics for realistic keypresses (Framer Motion style)
+            const springStiffness = 0.5;
+            const springDamping = 0.55;
+
+            for (const key in keyObjects) {
+                const mesh = keyObjects[key];
+                
+                // Calculate spring force
+                const force = (mesh.userData.targetY - mesh.position.y) * springStiffness;
+                
+                // Apply force to velocity, then damp
+                mesh.userData.velocity += force;
+                mesh.userData.velocity *= springDamping;
+                
+                // Apply velocity to position
+                mesh.position.y += mesh.userData.velocity;
+
+                // Subtle rotation tilt when pressed for mechanical feel
+                const targetTiltX = mesh.userData.targetY < 0 ? 0.04 : 0;
+                mesh.rotation.x += (targetTiltX - mesh.rotation.x) * 0.4;
+            }
+
+            // Smooth parallax
+            camera.position.x += (targetCamX - camera.position.x) * 0.05;
+            camera.position.z += (targetCamZ - camera.position.z) * 0.05;
+            camera.lookAt(0, 0, 0);
+
+            renderer.render(scene, camera);
+        }
+
+        // Start Loop
+        window.onload = function() {
+            animate();
+        };
+
+    </script>
+</body>
+</html>
